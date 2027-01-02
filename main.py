@@ -1,295 +1,214 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torch.optim import optimizer
-import os
+"""Run HyperNear and the baseline attacks on the public hypergraph benchmarks."""
 import copy
-import numpy as np
-import time
 import datetime
-import path
-import shutil
-import pdb
+import hashlib
+import json
+from pathlib import Path
+import random
+import numpy as np
+import scipy.sparse as sp
+import torch
+from torch.nn import functional as F
 import config
-import matplotlib.pyplot as plt
-from sklearn.decomposition import PCA
-from sklearn.manifold import TSNE
-
-args = config.parse()
-
-# GPU, seed
-torch.manual_seed(args.seed)
-np.random.seed(args.seed)
-
-os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
-os.environ['PYTHONHASHSEED'] = str(args.seed)
-
-use_norm = 'use-norm' if args.use_norm else 'no-norm'
-add_self_loop = 'add-self-loop' if args.add_self_loop else 'no-self-loop'
-
-#### Configure output directory
-
-dataname = f'{args.data}_{args.dataset}'
-model_name = args.model_name
-nlayer = args.nlayer
-dirname = f'{datetime.datetime.now()}'.replace(' ', '_').replace(':', '.')
-out_dir = path.Path(f'./{args.out_dir}/2-runs/{model_name}_{nlayer}_{dataname}/seed_{args.seed}')
-
-if out_dir.exists():
-    shutil.rmtree(out_dir)
-out_dir.makedirs_p()
-
-### Configure logger
-from logger import get_logger
-
-baselogger = get_logger('base logger', f'{out_dir}/logging.log', not args.nostdout)
-resultlogger = get_logger('result logger', f'{out_dir}/result.log', not args.nostdout)
-baselogger.info(args)
-
-# Load data
+from baselines import fast_gradient_attack, node_degree_attack, random_injection
 from data import data
-from prepare import *
-
-test_accs = []
-best_val_accs, best_test_accs = [], []
-new_test_accs = []
-new_best_val_accs, new_best_test_accs = [], []
-update_test_accs = []
-update_best_val_accs, update_best_test_accs = [], []
-
-resultlogger.info(args)
+from logger import get_logger
+from NIA import HypergraphAttack
+from prepare import (accuracy, fetch_data, incidence, model_incidence, initialise,
+                     bind_structure, forward_model, compute_homophily, homophily_loss, SplitHomophily)
 
 
-# Load data
-X, Y, G = fetch_data(args)
+def seed_all(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-for run in range(1, args.n_runs+1):
-    run_dir = out_dir / f'{run}'
-    run_dir.makedirs_p()
-
-    # Load data
-    args.split = run
-    _, train_idx, test_idx = data.load(args)
-    train_idx = torch.LongTensor(train_idx).cuda()
-    test_idx = torch.LongTensor(test_idx).cuda()
-
-    # Model 
-    model, optimizer, X, H = initialise(X, Y, G, args)
-    # 计算同配率
-    homophily_score_before = compute_homophily(H, X, args.data, args.dataset)#, True, False)
-    # print(f'Average homophily score : {homophily_score_before}')
-    
-    # pdb.set_trace()
-
-    baselogger.info(f'Run {run}/{args.n_runs}, Total Epochs: {args.epochs}')
-    baselogger.info(model)
-    baselogger.info(f'total_params:{sum(p.numel() for p in model.parameters() if p.requires_grad)}')
-
-    tic_run = time.time()
-
-    from collections import Counter
-    counter = Counter(Y[train_idx].tolist())
-    baselogger.info(counter)
-    label_rate = len(train_idx) / X.shape[0]
-    baselogger.info(f'label rate: {label_rate}')
-
-    best_test_acc, test_acc, Z = 0, 0, None    
-    for epoch in range(args.epochs):
-        # Train
-        tic_epoch = time.time()
-        model.train()
-
-        optimizer.zero_grad()
-        Z = model(X)
-        loss = F.nll_loss(Z[train_idx], Y[train_idx])
-
-        loss.backward()
-        optimizer.step()
-
-        train_time = time.time() - tic_epoch 
-        
-        # Eval
-        model.eval()
-        Z = model(X)
-        train_acc = accuracy(Z[train_idx], Y[train_idx])
-        test_acc = accuracy(Z[test_idx], Y[test_idx])
-
-        # Log acc
-        best_test_acc = max(best_test_acc, test_acc)
-        baselogger.info(f'epoch:{epoch} | loss:{loss:.4f} | train acc:{train_acc:.2f} | test acc:{test_acc:.2f} | time:{train_time*1000:.1f}ms')
-        
-    resultlogger.info(f"Run {run}/{args.n_runs}, best test accuracy: {best_test_acc:.2f}, acc(last): {test_acc:.2f}, total time: {time.time()-tic_run:.2f}s")
-    test_accs.append(test_acc)
-    best_test_accs.append(best_test_acc)
-
-    # Node Inject Attack
-    from NIA import HypergraphAttack
-    
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    hypergraph_attack = HypergraphAttack(H, X)
-
-    # Select k hyperedges to inject
-    k_values = args.k
-    k = int(H.shape[1] * 0.01) * k_values  # 10% hyperedges
-
-    # Inject nodes
-    modified_X, modified_H, ground_k, injected_indices = hypergraph_attack.inject_nodes(k, injection_ratio=0.05)
-    
-    # homophily_score_after_injection = compute_homophily(modified_H, modified_X, args.data, args.dataset)
-    # homophily_injection_loss = homophily_loss(homophily_score_before, homophily_score_after_injection, tolerance=0.1)
-   
-    new_best_test_acc, new_test_acc, Z = 0, 0, None    
-    update_best_test_acc, update_test_acc = 0, 0 
-
-    # Model initialization after injection
-    model, optimizer, new_X, new_H = initialise(X, Y, G, args, modified_X, modified_H)
-    # new_X = torch.from_numpy(new_X) # new_X是计算同配率用的
-
-    torch.set_printoptions(profile="full") 
-    baselogger.info(f'--------------begin---NIA------k={ground_k}----------')
-    
-    lambda_h = args.lambda_h  # Weight for the homophily regularization term <Injection>
-    # homo_budget = 0.1  # Budget for the homophily difference <Update>
-    
-    for epoch in range(args.epochs):    
-        # Train
-        tic_epoch = time.time()
+def train_clean(model, optimizer, X, Y, train_idx, epochs, valid_idx=None):
+    """Fit for a fixed number of epochs. With a validation set, keep its best epoch."""
+    best, state = -1., None
+    for _ in range(epochs):
         model.train()
         optimizer.zero_grad()
-        modified_X = modified_X.to(device)
-        Z = model(modified_X)
-        loss = F.nll_loss(Z[train_idx], Y[train_idx])
-        loss_value = loss.item()
+        loss = F.nll_loss(forward_model(model, X)[train_idx], Y[train_idx])
         loss.backward()
         optimizer.step()
-        train_time = time.time() - tic_epoch
-        
-        # Eval
-        model.eval()
-        Z = model(modified_X)
-        new_train_acc = accuracy(Z[train_idx], Y[train_idx])
-        new_test_acc = accuracy(Z[test_idx], Y[test_idx])
-
-        # Log acc
-        new_best_test_acc = max(new_best_test_acc, new_test_acc)
-        baselogger.info(f'epoch:{epoch} | loss after NIA:{loss:.4f} | train acc after NIA:{new_train_acc:.2f} | test acc after NIA:{new_test_acc:.2f} | time:{train_time*1000:.1f}ms')
-            
-        # Save current model and optimizer state
-        current_model_state = copy.deepcopy(model.state_dict())
-        current_optimizer_state = copy.deepcopy(optimizer.state_dict())    
-            
-        # Perform random splitting of injected hyperedge
-        split_attempts = 0
-        injected_edges = hypergraph_attack.injected_edges
-        original_edges = hypergraph_attack.original_edges
-        flag = False
-
-        while split_attempts < 2:    
-            modified_injected_edges = hypergraph_attack.random_split_hyperedge(injected_edges)
-            combined_edges = torch.cat((original_edges, modified_injected_edges), dim=1)
-            # Update model with new hyperedges
-            model, optimizer, _, _ = initialise(X, Y, G, args, modified_X, combined_edges)
-            
-            with torch.no_grad():
-                # Calculate loss after the splitting
-                Z = model(modified_X)
-                modified_loss = F.nll_loss(Z[train_idx], Y[train_idx]).item()
-                
-            homophily_score_after_update = compute_homophily(combined_edges, modified_X, args.data, args.dataset)
-            homophily_update_loss = homophily_loss(homophily_score_before, homophily_score_after_update, tolerance=0.1)
-            
-            # total_loss = modified_loss + lambda_h * homophily_update_loss
-            total_loss = modified_loss - lambda_h * homophily_update_loss
-            # If loss increases, accept the splitting and update the model parameters
-            # if modified_loss > loss_value and homophily_update_loss < homo_budget:
-            if total_loss > loss_value:
-                modified_H = combined_edges  # Accept the splitting
-                injected_edges = modified_injected_edges  
-                loss_value = total_loss
-                current_model_state = copy.deepcopy(model.state_dict())
-                current_optimizer_state = copy.deepcopy(optimizer.state_dict())
-                split_attempts = 0
-                flag = True
-                print("Splitting accepted, Loss increased to:", loss_value)
-                # print(modified_H.size())
-            else:
-                print("Splitting rejected, Loss remains:", loss_value)
-                # Restore model and optimizer state
-                model.load_state_dict(current_model_state)
-                optimizer.load_state_dict(current_optimizer_state)
-                # model.train()
-                # optimizer.zero_grad()
-                # modified_X = modified_X.to(device)
-                # Z = model(modified_X)
-                # loss = F.nll_loss(Z[train_idx], Y[train_idx])
-                # loss_value = loss.item()
-                # loss.backward()
-                # optimizer.step()
-                split_attempts += 1
-                
-        if flag:
-            model, optimizer, _, _ = initialise(X, Y, G, args, modified_X, modified_H)
-            # Train the updated model
-            tic_epoch = time.time()
-            model.train()
-            optimizer.zero_grad()
-            modified_X = modified_X.to(device)
-            Z = model(modified_X)
-            classification_loss = F.nll_loss(Z[train_idx], Y[train_idx])
-            # Calculate the homophily loss
-            homophily_score_after_train = compute_homophily(modified_H, modified_X, args.data, args.dataset)
-            homophily_train_loss = homophily_loss(homophily_score_before, homophily_score_after_train, tolerance=0.1)
-
-            # Combine the classification loss and homophily loss
-            # total_loss = classification_loss + lambda_h * homophily_train_loss
-            total_loss = classification_loss - lambda_h * homophily_train_loss
-            
-            total_loss.backward()
-            optimizer.step()
-            
-            train_time = time.time() - tic_epoch
-
-            # Eval
-            model.eval()
-            Z = model(modified_X)
-            update_train_acc = accuracy(Z[train_idx], Y[train_idx])
-            update_test_acc = accuracy(Z[test_idx], Y[test_idx])
-            update_best_test_acc = max(update_best_test_acc, update_test_acc)
-            baselogger.info(f'epoch:{epoch} | loss after update:{loss:.4f} | train acc after update:{update_train_acc:.2f} | test acc after update:{update_test_acc:.2f} | time:{train_time*1000:.1f}ms')
+        if valid_idx is not None:
+            score = evaluate(model, X, Y, valid_idx)
+            if score > best:
+                best, state = score, copy.deepcopy(model.state_dict())
+    if state is not None:
+        model.load_state_dict(state)
+    model.eval()
 
 
-    # visualize_distribution(X, modified_X, injected_indices, args.data, args.dataset)
-    # pdb.set_trace()
-    
-    
-    resultlogger.info(f"Run {run}/{args.n_runs}, best test accuracy after NIA: {new_best_test_acc:.2f}, acc(last) after NIA: {new_test_acc:.2f}, total time: {time.time()-tic_run:.2f}s")
-        
-    # Update the adjacency matrix with modified hyperedges
-    G_modified = {i: set() for i in range(modified_H.shape[1])}
-    for edge_idx in range(modified_H.shape[1]):
-        nodes = [idx for idx, val in enumerate(modified_H[:, edge_idx]) if val > 0]
-        G_modified[edge_idx] = set(nodes)
+@torch.no_grad()
+def evaluate(model, X, Y, ids):
+    model.eval()
+    return accuracy(forward_model(model, X)[ids], Y[ids])
 
-    # A_modified = compute_node_node_adjacency_matrix(G_modified, modified_X.shape[0])
-    # Compute homophily score
-    # new_X = new_X.cuda()
-    # homophily_score_after = compute_homophily(new_H, new_X, args.data, args.dataset)
-    
-    homophily_score_update = compute_homophily(modified_H, modified_X, args.data, args.dataset)#, False, True)
 
-    print(f'Average homophily score before attack: {homophily_score_before}')
-    # print(f'Average homophily score after attack: {homophily_score_after}') # 注入攻击后没有更新超边，注入节点全连接一条超边
-    print(f'Average homophily score after update: {homophily_score_update}')
-    
-    new_test_accs.append(new_test_acc)
-    new_best_test_accs.append(new_best_test_acc)
-    update_test_accs.append(update_test_acc)
-    update_best_test_accs.append(update_best_test_acc)
+def attack_labels(model, raw, X, Y, train_idx, args):
+    """Nodes and labels of the classification loss of the attacker, who has no labels
+    outside the training split: there the local model's clean predictions replace them."""
+    if args.attack_labels == "train":
+        return train_idx, Y[train_idx]
+    bind_structure(model, model_incidence(raw, args), X)
+    model.eval()
+    with torch.no_grad():
+        labels = forward_model(model, X).argmax(1)
+    labels[train_idx] = Y[train_idx]
+    return torch.arange(raw.shape[0], device=labels.device), labels
 
-baselogger.info(f'--------------Attack--ending-----k={ground_k}----------')
-resultlogger.info(f"Average best test accuracy: {np.mean(best_test_accs)} ± {np.std(best_test_accs)}")
-# resultlogger.info(f"Average best test accuracy After NI: {np.mean(new_best_test_accs)} ± {np.std(new_best_test_accs)}")
-resultlogger.info(f"Average best test accuracy After UpdateEdge: {np.mean(update_best_test_accs)} ± {np.std(update_best_test_accs)}")
-print(update_best_test_accs) 
+
+def graph_score(model, X, H, ids, labels, hom, clean_hom, args):
+    """Eq. (14) for the local model on the nodes ids."""
+    bind_structure(model, model_incidence(H, args), X)
+    model.eval()
+    with torch.no_grad():
+        classification = F.nll_loss(forward_model(model, X)[ids], labels).item()
+    return classification - args.lambda_h * homophily_loss(clean_hom, hom, args.tau)
+
+
+def fingerprint(model):
+    """Hash of every parameter and buffer, used to prove the victim is not modified."""
+    digest = hashlib.sha256()
+    for name, value in sorted(model.state_dict().items()):
+        digest.update(name.encode())
+        digest.update(value.detach().cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def build_attack(args, model, X, Y, raw, train_idx):
+    """Algorithm 1 against a frozen local model. Sees features, incidence and the
+    labels of train_idx only. Returns the attacked features, the initial and final
+    incidences and a report."""
+    clean_hom = compute_homophily(raw, X)
+    ids, labels = attack_labels(model, raw, X, Y, train_idx, args)
+    attack = HypergraphAttack(raw, X, seed=args.seed)
+    requested = int(raw.shape[1] * args.k / 100)
+    if args.k > 0 and raw.shape[1] > 0:
+        requested = max(requested, 1)  # only affects small synthetic graphs
+    new_X, H, _, _ = attack.inject_nodes(requested, args.ir, nodes_per_hyperedge=args.nodes_per_hyperedge,
+        perturbation_std=args.perturbation_std, budget=args.budget,
+        connect_original=args.injected_edge == "paper")
+    initial = H
+    homophily = SplitHomophily(attack.original_edges, attack.injected_edges, new_X)
+    hom = homophily.mean(homophily.values)
+    current = graph_score(model, new_X, H, ids, labels, hom, clean_hom, args)
+    report = dict(homophily_before=clean_hom, homophily_initial=hom, initial_objective=current,
+                  requested_hyperedges=requested, **attack.info)
+    edges, accepted, rejected, proposals = attack.injected_edges, 0, 0, 0
+    steps = max(400, attack.info["injected_nodes"]) if args.split_steps is None else args.split_steps
+    for _ in range(steps):
+        proposal = attack.random_split_hyperedge(edges)
+        if proposal is None:
+            break
+        proposals += 1
+        candidate = sp.hstack([attack.original_edges, proposal], format="csr")
+        values = homophily.split(proposal, attack.split_columns)
+        candidate_hom = homophily.mean(values)
+        score = graph_score(model, new_X, candidate, ids, labels, candidate_hom, clean_hom, args)
+        # Eq. (14) is maximised, so a split is kept only if it raises the objective.
+        # Splits preserve memberships, so the budget cannot be exceeded here.
+        if score > current:
+            H, edges, current, hom, homophily.values = candidate, proposal, score, candidate_hom, values
+            accepted, rejected = accepted + 1, 0
+        else:
+            rejected += 1
+            if args.split_patience and rejected >= args.split_patience:
+                break
+    report.update(homophily_after=hom, final_objective=current, split_proposals=proposals, accepted_splits=accepted,
+                  added_incidences=int(H.nnz - raw.nnz), incidence_budget=args.budget)
+    return new_X, initial, H, report
+
+
+def build_baseline(args, model, X, Y, raw, train_idx):
+    rng = np.random.default_rng(args.seed)
+    if args.attack == "random":
+        new_X, H, report = random_injection(raw, X, args, rng)
+    elif args.attack == "nda":
+        new_X, H, report = node_degree_attack(raw, X, args, rng)
+    else:
+        new_X, H, report = fast_gradient_attack(model, raw, X, Y, train_idx, args)
+    return new_X, None, H, dict(homophily_before=compute_homophily(raw, X), homophily_after=compute_homophily(H, new_X),
+                                added_incidences=int(H.nnz - raw.nnz), **report)
+
+
+def run_experiment(args, X, Y, G, train_idx, test_idx, logger=None, clean_model=None, valid_idx=None):
+    raw = incidence(G, X.shape[0])
+    if clean_model is None:
+        clean_model, optimizer, _, _ = initialise(X, Y, G, args)
+        train_clean(clean_model, optimizer, X, Y, train_idx, args.epochs, valid_idx)
+    bind_structure(clean_model, model_incidence(raw, args), X)
+    clean_model.requires_grad_(False)
+    clean_acc = evaluate(clean_model, X, Y, test_idx)
+    weights = fingerprint(clean_model)
+    build = build_attack if args.attack == "hypernear" else build_baseline
+    new_X, initial, H, report = build(args, clean_model, X, Y, raw, train_idx)
+    # Fixed protocol, Eq. (5): the victim keeps the parameters fitted on the clean graph.
+    metrics = dict(attack=args.attack, clean_accuracy=clean_acc)
+    if initial is not None:  # HyperNear before the structural updates
+        bind_structure(clean_model, model_incidence(initial, args), new_X)
+        metrics["initial_accuracy"] = evaluate(clean_model, new_X, Y, test_idx)
+    bind_structure(clean_model, model_incidence(H, args), new_X)
+    metrics["fixed_accuracy"] = evaluate(clean_model, new_X, Y, test_idx)
+    if fingerprint(clean_model) != weights:
+        raise RuntimeError("The pretrained victim changed during the attack")
+    metrics.update(report, model_sha256=weights)
+    if args.protocol == "poisoning":
+        # Separate protocol: a new victim is fitted from scratch on the final graph.
+        seed_all(args.seed)
+        poisoned, po, _, _ = initialise(X, Y, G, args, new_X, model_incidence(H, args))
+        train_clean(poisoned, po, new_X, Y, train_idx, args.epochs, valid_idx)
+        metrics["poisoning_accuracy"] = evaluate(poisoned, new_X, Y, test_idx)
+    if logger:
+        logger.info(json.dumps(metrics))
+    return metrics, H, new_X, clean_model
+
+
+def main(argv=None, transfer=False):
+    args = config.parse(argv, transfer=transfer)
+    if args.device is None:
+        args.device = "cuda" if args.gpu >= 0 and torch.cuda.is_available() else "cpu"
+    if args.device == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but unavailable; use --device cpu")
+        args.device = f"cuda:{max(args.gpu, 0)}"
+    device = torch.device(args.device)
+    timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    directory = Path(args.out_dir) / f"{args.model_name}_{args.data}_{args.dataset}" / timestamp
+    directory.mkdir(parents=True, exist_ok=False)
+    logger = get_logger(str(directory), directory / "result.log", not args.nostdout)
+    logger.info(str(args))
+    base_seed, start_split = args.seed, args.split
+    X, Y, G = fetch_data(args)
+    summaries = []
+    for offset in range(args.n_runs):
+        args.split = start_split + offset
+        args.seed = base_seed + offset
+        seed_all(args.seed)
+        dataset, train, test = data.load(args)
+        if args.dev_fold:  # parameter selection: the official test nodes are dropped here
+            train, test = data.development_fold(train, dataset["labels"].argmax(1), args.dev_fold, args.split)
+        valid = None
+        if args.split_scheme == "random":
+            train, valid, test = data.random_split(dataset["n"], args.train_prop, args.valid_prop, args.seed)
+            valid = torch.as_tensor(valid, device=device, dtype=torch.long)
+        train = torch.as_tensor(train, device=device, dtype=torch.long)
+        test = torch.as_tensor(test, device=device, dtype=torch.long)
+        logger.info(f"Split {args.split}, seed {args.seed}, accuracy on {'development fold' if args.dev_fold else args.split_scheme + ' test split'}")
+        metrics, _, _, _ = run_experiment(args, X, Y, G, train, test, logger, valid_idx=valid)
+        summaries.append(dict(split=args.split, seed=args.seed, dev_fold=args.dev_fold, **metrics))
+    keys = ("clean_accuracy", "initial_accuracy", "fixed_accuracy", "poisoning_accuracy")
+    summary = {k: {"mean": float(np.mean([r[k] for r in summaries])),
+                   "std": float(np.std([r[k] for r in summaries]))}
+               for k in keys if k in summaries[0]}
+    logger.info(json.dumps(summary))
+    return summary
+
+
+if __name__ == "__main__":
+    main()
